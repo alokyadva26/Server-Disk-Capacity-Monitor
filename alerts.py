@@ -154,3 +154,77 @@ def evaluate_daily_growth_gb(
         prev_date = curr_date
 
     return alerts
+
+
+def evaluate_days_to_full(
+    rule: dict[str, Any], series: list[Snapshot]
+) -> list[tuple[str, str, str, str]]:
+    """Evaluate days-to-full projection alerts based on rolling average growth."""
+    lookback_days = int(rule["lookback_days"])
+    if lookback_days <= 0 or len(series) <= lookback_days:
+        return []
+
+    max_days_left = float(rule["max_days_left"])
+    rule_id = str(rule["id"])
+    host = rule["host"]
+    message = f"days_to_full <= {format_num(max_days_left)}d ({lookback_days}d)"
+
+    dates = [_parse_date(snapshot.date) for snapshot in series]
+    alerts: list[tuple[str, str, str, str]] = []
+    active = False
+
+    for i in range(lookback_days, len(series)):
+        if (dates[i] - dates[i - lookback_days]).days != lookback_days:
+            active = False
+            continue
+
+        avg_daily_growth = (
+            series[i].used_gb - series[i - lookback_days].used_gb
+        ) / lookback_days
+        if avg_daily_growth <= 0:
+            active = False
+            continue
+
+        remaining_gb = max(0.0, series[i].total_gb - series[i].used_gb)
+        days_left = remaining_gb / avg_daily_growth
+
+        if days_left <= max_days_left:
+            if not active:
+                alerts.append((series[i].date, rule_id, host, message))
+                active = True
+        else:
+            active = False
+
+    return alerts
+
+
+def evaluate_inode_divergence(
+    rule: dict[str, Any], series: list[Snapshot]
+) -> list[tuple[str, str, str, str]]:
+    """Evaluate inode vs. space utilization divergence alerts."""
+    if len(series) < 2:
+        return []
+
+    min_gap_pct = float(rule["min_gap_pct"])
+    rule_id = str(rule["id"])
+    host = rule["host"]
+    message = f"inode_divergence >= {format_num(min_gap_pct)}%"
+
+    alerts: list[tuple[str, str, str, str]] = []
+    prev_date = _parse_date(series[0].date)
+    prev_gap = series[0].inode_pct - series[0].utilization_pct
+
+    for curr_snap in series[1:]:
+        curr_date = _parse_date(curr_snap.date)
+        curr_gap = curr_snap.inode_pct - curr_snap.utilization_pct
+        if (
+            (curr_date - prev_date).days == 1
+            and prev_gap < min_gap_pct
+            and curr_gap >= min_gap_pct
+        ):
+            alerts.append((curr_snap.date, rule_id, host, message))
+
+        prev_date = curr_date
+        prev_gap = curr_gap
+
+    return alerts
