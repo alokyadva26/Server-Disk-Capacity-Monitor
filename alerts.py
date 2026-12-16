@@ -1,7 +1,8 @@
-"""Data ingestion and preprocessing pipeline for Server Disk Capacity Monitor."""
+"""Server Disk Capacity Monitor alert pipeline and CLI."""
 
 import csv
 import json
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -228,3 +229,74 @@ def evaluate_inode_divergence(
         prev_gap = curr_gap
 
     return alerts
+
+
+def _rule_id_sort_key(rule_id: str) -> tuple[int, int, str]:
+    """Sort numeric rule IDs numerically before non-numeric string IDs."""
+    try:
+        return (0, int(rule_id), rule_id)
+    except ValueError:
+        return (1, 0, rule_id)
+
+
+def evaluate_all(
+    snapshots_by_host: dict[str, list[Snapshot]], rules: list[dict[str, Any]]
+) -> list[str]:
+    """Evaluate all alert rules across hosts and return sorted, formatted alerts."""
+    evaluators = {
+        "utilization_pct": evaluate_utilization_pct,
+        "daily_growth_gb": evaluate_daily_growth_gb,
+        "days_to_full": evaluate_days_to_full,
+        "inode_divergence": evaluate_inode_divergence,
+    }
+
+    prepared_by_host = {
+        host: prepare_host_series(snapshots)
+        for host, snapshots in snapshots_by_host.items()
+    }
+
+    collected_alerts: list[tuple[str, str, str, str]] = []
+
+    for rule in rules:
+        host = rule["host"]
+        series = prepared_by_host.get(host)
+        if series is None:
+            continue
+
+        rule_type = rule["type"]
+        evaluator = evaluators.get(rule_type)
+        if evaluator is None:
+            raise ValueError(f"Unknown alert rule type: {rule_type!r}")
+
+        collected_alerts.extend(evaluator(rule, series))
+
+    collected_alerts.sort(
+        key=lambda alert: (_parse_date(alert[0]), _rule_id_sort_key(alert[1]))
+    )
+
+    return [
+        f"{date} | {rule_id} | {host} | {message}"
+        for date, rule_id, host, message in collected_alerts
+    ]
+
+
+def main() -> None:
+    """CLI entry point for evaluating server disk capacity alerts."""
+    if len(sys.argv) != 3:
+        print(
+            "Usage: python alerts.py <disk_usage.csv> <rules.json>",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    csv_path = sys.argv[1]
+    json_path = sys.argv[2]
+
+    snapshots_by_host = load_snapshots(csv_path)
+    rules = load_rules(json_path)
+    for alert_line in evaluate_all(snapshots_by_host, rules):
+        print(alert_line)
+
+
+if __name__ == "__main__":
+    main()
