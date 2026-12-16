@@ -68,15 +68,89 @@ def load_rules(json_path: str) -> list[dict[str, Any]]:
     return data
 
 
+def _parse_date(date_str: str) -> datetime:
+    """Parse a YYYY-MM-DD date string into a datetime."""
+    return datetime.strptime(date_str.strip(), "%Y-%m-%d")
+
+
+def format_num(val: float | int) -> str:
+    """Format whole numbers without '.0' and keep decimals as-is."""
+    if float(val).is_integer():
+        return str(int(val))
+    return str(val)
+
+
 def prepare_host_series(snapshots: list[Snapshot]) -> list[Snapshot]:
     """Deduplicate snapshots by date (keeping the latest row) and sort chronologically."""
     deduped_by_date: dict[datetime, Snapshot] = {}
 
     for snapshot in snapshots:
-        parsed_date = datetime.strptime(snapshot.date.strip(), "%Y-%m-%d")
+        parsed_date = _parse_date(snapshot.date)
         deduped_by_date[parsed_date] = snapshot
 
     return [
         snapshot
         for _, snapshot in sorted(deduped_by_date.items(), key=lambda item: item[0])
     ]
+
+
+def evaluate_utilization_pct(
+    rule: dict[str, Any], series: list[Snapshot]
+) -> list[tuple[str, str, str, str]]:
+    """Evaluate disk utilization percentage alerts with hysteresis."""
+    threshold_pct = float(rule["threshold_pct"])
+    hysteresis_pct = float(rule.get("hysteresis_pct", 0.0))
+    reset_threshold = threshold_pct - hysteresis_pct
+    rule_id = str(rule["id"])
+    host = rule["host"]
+    message = f"utilization_pct >= {format_num(threshold_pct)}%"
+
+    alerts: list[tuple[str, str, str, str]] = []
+    active = False
+
+    for snapshot in series:
+        util_pct = snapshot.utilization_pct
+        if not active:
+            if util_pct >= threshold_pct:
+                alerts.append((snapshot.date, rule_id, host, message))
+                active = True
+        elif util_pct < reset_threshold:
+            active = False
+
+    return alerts
+
+
+def evaluate_daily_growth_gb(
+    rule: dict[str, Any], series: list[Snapshot]
+) -> list[tuple[str, str, str, str]]:
+    """Evaluate consecutive daily disk growth alerts."""
+    if len(series) < 2:
+        return []
+
+    min_delta_gb = float(rule["min_delta_gb"])
+    streak_days = int(rule["streak_days"])
+    rule_id = str(rule["id"])
+    host = rule["host"]
+    message = f"daily_growth_gb >= {format_num(min_delta_gb)}GB ({streak_days}d)"
+
+    alerts: list[tuple[str, str, str, str]] = []
+    streak = 0
+    prev_snapshot = series[0]
+    prev_date = _parse_date(prev_snapshot.date)
+
+    for curr_snapshot in series[1:]:
+        curr_date = _parse_date(curr_snapshot.date)
+        if (
+            (curr_date - prev_date).days == 1
+            and curr_snapshot.used_gb - prev_snapshot.used_gb >= min_delta_gb
+        ):
+            streak += 1
+            if streak == streak_days:
+                alerts.append((curr_snapshot.date, rule_id, host, message))
+        else:
+            streak = 0
+
+        prev_snapshot = curr_snapshot
+        prev_date = curr_date
+
+    return alerts
