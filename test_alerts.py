@@ -1,5 +1,7 @@
 """Comprehensive unit and integration test suite for alerts.py."""
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -389,6 +391,61 @@ class TestRealWorldMessyDataAndCLI(unittest.TestCase):
         finally:
             os.remove(csv_path)
             os.remove(json_path)
+
+    def test_invalid_date_logs_error_to_stderr_and_exits_nonzero(self) -> None:
+        csv_content = (
+            "date,host,used_gb,total_gb,inode_pct\n"
+            "2026-10-01,web-01,50,100,20\n"
+            "2026-10-35,web-01,75,100,35\n"
+        )
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".csv", delete=False) as tmp:
+            tmp.write(csv_content)
+            csv_path = tmp.name
+
+        try:
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf), self.assertRaises(SystemExit) as ctx:
+                load_snapshots(csv_path)
+
+            self.assertEqual(ctx.exception.code, 1)
+            err_msg = stderr_buf.getvalue()
+            self.assertIn("invalid date '2026-10-35'", err_msg)
+            self.assertIn("row 3", err_msg)
+            self.assertIn("web-01", err_msg)
+        finally:
+            os.remove(csv_path)
+
+    def test_negative_total_gb_logs_warning_to_stderr_and_skips_row(self) -> None:
+        csv_content = (
+            "date,host,used_gb,total_gb,inode_pct\n"
+            "2026-10-01,web-01,50,-100,20\n"
+            "2026-10-02,web-01,90,100,25\n"
+        )
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".csv", delete=False) as tmp:
+            tmp.write(csv_content)
+            csv_path = tmp.name
+
+        try:
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                grouped = load_snapshots(csv_path)
+
+            warn_msg = stderr_buf.getvalue()
+            self.assertIn("negative total_gb", warn_msg)
+            self.assertIn("row 2", warn_msg)
+            self.assertIn("web-01", warn_msg)
+            self.assertEqual(len(grouped["web-01"]), 1)
+            self.assertEqual(grouped["web-01"][0].date, "2026-10-02")
+
+            rules = [
+                {"id": 1, "host": "web-01", "type": "utilization_pct", "threshold_pct": 85, "hysteresis_pct": 5}
+            ]
+            self.assertEqual(
+                evaluate_all(grouped, rules),
+                ["2026-10-02 | 1 | web-01 | utilization_pct >= 85%"],
+            )
+        finally:
+            os.remove(csv_path)
 
 
 if __name__ == "__main__":

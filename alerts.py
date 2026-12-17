@@ -4,7 +4,7 @@ import csv
 import json
 import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 
@@ -37,7 +37,7 @@ def load_snapshots(csv_path: str) -> dict[str, list[Snapshot]]:
 
         reader.fieldnames = [field.strip() for field in reader.fieldnames]
 
-        for row in reader:
+        for row_num, row in enumerate(reader, start=2):
             cleaned = {
                 key: value.strip() if value is not None else ""
                 for key, value in row.items()
@@ -46,12 +46,34 @@ def load_snapshots(csv_path: str) -> dict[str, list[Snapshot]]:
             if not cleaned or all(not value for value in cleaned.values()):
                 continue
 
+            date_str = cleaned["date"]
+            host = cleaned["host"]
+            try:
+                date.fromisoformat(date_str)
+            except ValueError:
+                print(
+                    f"Error: invalid date '{date_str}' on row {row_num} for host '{host}'",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
+            used_gb = float(cleaned["used_gb"])
+            total_gb = float(cleaned["total_gb"])
+            inode_pct = float(cleaned["inode_pct"])
+
+            if total_gb < 0:
+                print(
+                    f"Warning: negative total_gb ({total_gb}) on row {row_num} for host '{host}' on {date_str}; skipping row",
+                    file=sys.stderr,
+                )
+                continue
+
             snapshot = Snapshot(
-                date=cleaned["date"],
-                host=cleaned["host"],
-                used_gb=float(cleaned["used_gb"]),
-                total_gb=float(cleaned["total_gb"]),
-                inode_pct=float(cleaned["inode_pct"]),
+                date=date_str,
+                host=host,
+                used_gb=used_gb,
+                total_gb=total_gb,
+                inode_pct=inode_pct,
             )
             grouped.setdefault(snapshot.host, []).append(snapshot)
 
